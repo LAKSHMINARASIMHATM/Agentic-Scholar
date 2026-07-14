@@ -118,25 +118,34 @@ def citation_verifier_node(state: AgentState) -> AgentState:
     verified_claims: list[dict] = []
 
     for (sentence, ev_idx), raw in zip(pair_meta, raw_scores):
-        # raw is a 3-element array [contradiction, entailment, neutral]
-        if hasattr(raw, "__iter__") and len(raw) == 3:
-            probs = _softmax(list(raw))
-            entailment_prob = probs[ENTAILMENT_IDX]
-        else:
-            # Some cross-encoder versions return single scalar (relevance)
-            entailment_prob = float(raw) / 10.0  # normalise rough approximation
-            entailment_prob = max(0.0, min(1.0, entailment_prob))
+        raw_val = float(raw)
 
-        verdict = _verdict(entailment_prob)
+        # cross-encoder/nli-deberta-v3-small outputs a single scalar:
+        # Higher positive values → more entailment (contradiction is negative)
+        # Calibrated thresholds from ms-marco-style scoring:
+        #   raw > 0    → likely Supported
+        #   -2 < raw ≤ 0 → Partial
+        #   raw ≤ -2   → Unsupported
+        if raw_val > 0:
+            verdict = "Supported"
+            confidence = min(1.0, 0.6 + raw_val / 10.0)
+        elif raw_val > -2:
+            verdict = "Partial"
+            confidence = 0.35 + (raw_val + 2) / 10.0
+        else:
+            verdict = "Unsupported"
+            confidence = max(0.0, 0.2 + (raw_val + 2) / 10.0)
+
+        confidence = round(max(0.0, min(1.0, confidence)), 3)
         claim = VerifiedClaim(
             claim_text=sentence,
             evidence_index=ev_idx,
             verdict=verdict,
-            confidence=round(entailment_prob, 3),
+            confidence=confidence,
             evidence_text=evidence_map[ev_idx]["text"][:300],
         )
         verified_claims.append(claim.model_dump())
-        logger.debug(f"  [{verdict}] conf={entailment_prob:.2f} | {sentence[:60]}...")
+        logger.debug(f"  [{verdict}] raw={raw_val:.2f} conf={confidence:.2f} | {sentence[:60]}...")
 
     # Overall confidence = mean entailment of all claims
     if verified_claims:
